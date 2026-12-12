@@ -4,6 +4,8 @@ import { createNotificationTransport } from "../factories/notification-factory";
 import { handleOrderHtml, handleOrderText } from "../handlers/orderHandler";
 import config from "config"
 import fs from "fs";
+import logger from "./logger";
+import { OrderEvents } from "../types";
 
 function buildSsl(): KafkaConfig["ssl"] {
     if (config.has("kafka.ssl.caPath")) {
@@ -26,6 +28,24 @@ function buildSasl(): KafkaConfig["sasl"] {
     if (mechanism === "scram-sha-256") return { mechanism: "scram-sha-256", username, password };
     if (mechanism === "scram-sha-512") return { mechanism: "scram-sha-512", username, password };
     return { mechanism: "plain", username, password };
+}
+
+const MAX_MESSAGE_SIZE = 100 * 1024
+const ALLOWED_EVENTS = new Set(Object.values(OrderEvents))
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
+
+const isPlainObject = (value: unknown): value is Record<string, unknown> =>
+    typeof value === "object" && value !== null && !Array.isArray(value)
+
+const extractEmail = (order: unknown): string | null => {
+    if (!isPlainObject(order) || !isPlainObject(order.data)) return null
+    const customer = order.data.customerId
+    if (!isPlainObject(customer)) return null
+    const email = customer.email
+    if (typeof email !== "string") return null
+    const trimmed = email.trim()
+    if (!trimmed || trimmed.length > 254 || !EMAIL_REGEX.test(trimmed)) return null
+    return trimmed
 }
 
 export class KafkaBroker implements MessageBroker {
@@ -70,25 +90,40 @@ export class KafkaBroker implements MessageBroker {
         partition,
         message,
       }: EachMessagePayload) => {
-        // Logic to handle incoming messages.
-        console.log({
-          value: message.value.toString(),
-          topic,
-          partition,
-        });
+        if (topic !== "order" || !message.value) return
+        if (message.value.length > MAX_MESSAGE_SIZE) {
+          logger.warn("Skipping oversized order message", { topic, partition })
+          return
+        }
+        try {
+          const order: unknown = JSON.parse(message.value.toString())
+          if (!isPlainObject(order)) return
+          const eventType = order.event_type
+          if (typeof eventType !== "string" || !ALLOWED_EVENTS.has(eventType as OrderEvents)) {
+            return
+          }
 
-        if(topic === "order") {
-          // todo: Decide if u wish to send the notification or not // based on event type
+          const recipient = extractEmail(order)
+          if (!recipient) {
+            logger.warn("Skipping notification without valid customer email", {
+              topic,
+              partition,
+            })
+            return
+          }
+
           const transport = createNotificationTransport("mail")
-
-          const order = JSON.parse(message.value.toString())
-          
-
           await transport.send({
-            to: order.data.customerId.email || config.get("mail.from"),
+            to: recipient,
             subject: "Order Updates.",
             text: handleOrderText(order),
-            html: handleOrderHtml(order)
+            html: handleOrderHtml(order),
+          })
+        } catch (err) {
+          logger.error("Failed to process order notification", {
+            topic,
+            partition,
+            error: err instanceof Error ? err.message : String(err),
           })
         }
       },
